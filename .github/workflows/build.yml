@@ -1,0 +1,77 @@
+name: port
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          java-version: |
+            21
+            25
+          distribution: 'microsoft'
+      - name: get the real mod
+        run: git clone --depth 1 --branch v0.3.0 https://github.com/sh4de0/limb-by-limb mod
+      - name: change it for 1.21.11
+        working-directory: mod
+        run: |
+          cat > ../patch.py <<'END_OF_PATCH'
+          import re, pathlib
+          def edit(f, old, new, count=1):
+              p = pathlib.Path(f); s = p.read_text()
+              assert old in s, f + ": " + old
+              p.write_text(s.replace(old, new, count))
+
+          edit('settings.gradle.kts', 'node("1.21.1", "forge")', 'node("1.21.1", "forge")\n        node("1.21.11", "fabric")')
+
+          p = pathlib.Path('stonecutter.properties.toml')
+          p.write_text(p.read_text() + '''
+          ["1.21.11"]
+          mod.java = "21"
+
+          [fabric."1.21.11"]
+          deps.fabric_loader = "0.20.1"
+          deps.fabric_api = "0.141.7+1.21.11"
+          deps.modmenu = "none"
+          mod.mc_compat = "~1.21.11"
+          mod.loader_compat = ">=0.18.0"
+          ''')
+
+          # 1.21.11 draws with render states, like the 26.x code
+          edit('buildSrc/src/main/kotlin/ModBuild.kt', 'if (name.startsWith("1.")) "mc1"', 'if (name.startsWith("1.") && !name.startsWith("1.21.11")) "mc1"')
+
+          # Renames that already happened in 1.21.11
+          p = pathlib.Path('stonecutter.gradle.kts')
+          s = p.read_text()
+          keys = ['"ResourceLocation"', 'vehicle.Boat', 'RenderType;', 'net.minecraft.Util', 'entity.animal.', 'entity.npc.',
+                  'entity.monster.', 'instanceof EnderMan', 'entity.projectile.', 'RenderTypes.', 'model.PlayerModel', 'model.IllagerModel',
+                  'MobEffects.', 'getMainCamera', 'camera.get']
+          lines = [l.replace('string(mc26)', 'string(current.parsed >= "1.21.11")') if any(k in l for k in keys) else l for l in s.split('\n')]
+          p.write_text('\n'.join(lines))
+
+          p = pathlib.Path('build.fabric.gradle.kts')
+          s = p.read_text()
+          s = '\n'.join(l for l in s.split('\n') if 'parchment(' not in l and 'modMenu' not in l)
+          s += '\ntasks.withType<JavaCompile>().configureEach { options.compilerArgs.addAll(listOf("-Xmaxerrs", "3000")) }\n'
+          p.write_text(s)
+
+          # Mod Menu button and the old access widener are left out of this first try
+          pathlib.Path('src/main/java/fr/limbbylimb/platform/fabric/ModMenuIntegration.java').unlink()
+          p = pathlib.Path('src/main/resources/fabric.mod.json')
+          p.write_text('\n'.join(l for l in p.read_text().split('\n') if 'ModMenuIntegration' not in l))
+          p.write_text(re.sub(r',(\s*})', r'\1', p.read_text()))
+          pathlib.Path('src/main/resources/limbbylimb.accesswidener').write_text('accessWidener v2 named\n')
+          END_OF_PATCH
+          python3 ../patch.py
+      - name: build
+        working-directory: mod
+        run: |
+          set -o pipefail
+          ./gradlew :1.21.11-fabric:build --no-configuration-cache 2>&1 | tee ../build-log.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result
+          path: |
+            build-log.txt
+            mod/versions/1.21.11-fabric/build/libs/*.jar
